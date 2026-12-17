@@ -114,6 +114,8 @@ type BarmanCloudPluginInfo struct {
 	ObjectStoreName string
 	// ObjectStoreNamespace is the namespace of the ObjectStore CRD (defaults to cluster namespace)
 	ObjectStoreNamespace string
+	// ServerName overrides the cluster name as the ObjectStore recovery window key.
+	ServerName string
 }
 
 // ObjectStoreBackupStatus contains backup status from an ObjectStore CRD
@@ -340,8 +342,9 @@ func (d *Discovery) extractBarmanCloudPluginInfo(
 			info.IsWALArchiver = isWALArchiver
 		}
 
-		// Extract parameters to find barmanObjectName
+		// The plugin can keep multiple server histories in one ObjectStore.
 		if params, ok := pluginMap["parameters"].(map[string]interface{}); ok {
+			info.ServerName, _ = params["serverName"].(string)
 			if barmanObjectName, ok := params["barmanObjectName"].(string); ok {
 				info.ObjectStoreName = barmanObjectName
 			}
@@ -514,12 +517,16 @@ func (d *Discovery) GetBackupStatusForCluster(
 		cluster.Status.BarmanCloudPlugin.Enabled &&
 		cluster.Status.BarmanCloudPlugin.ObjectStoreName != "" {
 
-		return d.GetObjectStoreBackupStatus(
-			ctx,
-			cluster.Status.BarmanCloudPlugin.ObjectStoreName,
-			cluster.Status.BarmanCloudPlugin.ObjectStoreNamespace,
-			cluster.Name,
-		)
+		plugin := cluster.Status.BarmanCloudPlugin
+		server := plugin.ServerName
+		if server == "" {
+			server = cluster.Name
+		}
+		status, err := d.GetObjectStoreBackupStatus(ctx, plugin.ObjectStoreName, plugin.ObjectStoreNamespace, server)
+		if status != nil {
+			status.ClusterName = cluster.Name
+		}
+		return status, err
 	}
 
 	// Otherwise, return status from cluster itself (legacy mode)

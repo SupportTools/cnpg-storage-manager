@@ -19,6 +19,7 @@ package cnpg
 import (
 	"context"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -438,5 +439,65 @@ func TestClusterInfo_Labels(t *testing.T) {
 	}
 	if info.Labels["team"] != "database" {
 		t.Error("expected team=database label")
+	}
+}
+
+// A major upgrade can leave multiple Barman server histories in the same
+// ObjectStore. Neither the cluster name nor the newest timestamp identifies
+// which history belongs to the current primary.
+func TestBackupStatusUsesConfiguredBarmanServer(t *testing.T) {
+	const old = "2026-12-11T23:20:52Z"
+	const first = "2026-12-11T23:42:18Z"
+	const recent = "2026-12-17T03:10:28Z"
+	window := func(start, last string) map[string]interface{} {
+		return map[string]interface{}{"firstRecoverabilityPoint": start, "lastSuccessfulBackupTime": last}
+	}
+	store := &unstructured.Unstructured{}
+	store.SetGroupVersionKind(ObjectStoreGVK)
+	store.SetName("backups")
+	store.SetNamespace("dev")
+	store.Object["status"] = map[string]interface{}{"serverRecoveryWindow": map[string]interface{}{
+		"db":        window(old, old),
+		"db-pg18":   window(first, recent),
+		"unrelated": window(recent, "2026-12-17T10:00:00Z"),
+	}}
+	discovery := NewDiscovery(fake.NewClientBuilder().WithObjects(store).Build())
+	for _, tt := range []struct{ name, server, start, last string }{
+		{"explicit server", "db-pg18", first, recent},
+		{"omitted server", "", old, old},
+		{"missing explicit window", "db-next", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := map[string]interface{}{"barmanObjectName": store.GetName()}
+			if tt.server != "" {
+				params["serverName"] = tt.server
+			}
+			cluster := &unstructured.Unstructured{}
+			cluster.SetGroupVersionKind(CNPGClusterGVK)
+			cluster.SetName("db")
+			cluster.SetNamespace(store.GetNamespace())
+			cluster.Object["spec"] = map[string]interface{}{"plugins": []interface{}{
+				map[string]interface{}{"name": BarmanCloudPluginName, "parameters": params},
+			}}
+			info, err := discovery.extractClusterInfo(cluster)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := discovery.GetBackupStatusForCluster(t.Context(), info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.last == "" {
+				if got != nil {
+					t.Fatalf("unexpected fallback to another server: %+v", got)
+				}
+				return
+			}
+			if got == nil || got.FirstRecoverabilityPoint == nil || got.LastSuccessfulBackupTime == nil ||
+				got.ClusterName != cluster.GetName() || got.FirstRecoverabilityPoint.Format(time.RFC3339) != tt.start ||
+				got.LastSuccessfulBackupTime.Format(time.RFC3339) != tt.last {
+				t.Fatalf("wrong recovery window for %q: %+v", tt.server, got)
+			}
+		})
 	}
 }
